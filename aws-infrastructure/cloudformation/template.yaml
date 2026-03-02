@@ -1,0 +1,306 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Interview.AI — AWS Serverless Backend
+  Complete infrastructure: API Gateway + Lambda + DynamoDB + S3 + Bedrock
+
+# ============================================================================
+# PARAMETERS
+# ============================================================================
+Parameters:
+  Environment:
+    Type: String
+    Default: prod
+    AllowedValues: [dev, staging, prod]
+  AllowedOrigin:
+    Type: String
+    Default: '*'
+    Description: CORS origin (set to Amplify domain in production)
+  BedrockModelId:
+    Type: String
+    Default: anthropic.claude-3-sonnet-20240229-v1:0
+  BedrockRegion:
+    Type: String
+    Default: us-east-1
+
+# ============================================================================
+# GLOBALS
+# ============================================================================
+Globals:
+  Function:
+    Runtime: nodejs20.x
+    Timeout: 30
+    MemorySize: 256
+    Environment:
+      Variables:
+        USERS_TABLE: !Ref UsersTable
+        SESSIONS_TABLE: !Ref SessionsTable
+        FEEDBACK_TABLE: !Ref FeedbackTable
+        S3_BUCKET_NAME: !Ref StorageBucket
+        ALLOWED_ORIGIN: !Ref AllowedOrigin
+        BEDROCK_MODEL_ID: !Ref BedrockModelId
+        AWS_BEDROCK_REGION: !Ref BedrockRegion
+
+# ============================================================================
+# RESOURCES
+# ============================================================================
+Resources:
+
+  # ─── API Gateway ──────────────────────────────────────────────────────
+  InterviewApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      Name: InterviewAI-API
+      StageName: !Ref Environment
+      Cors:
+        AllowMethods: "'GET,POST,PUT,DELETE,OPTIONS'"
+        AllowHeaders: "'Content-Type,Authorization,X-Api-Key'"
+        AllowOrigin: !Sub "'${AllowedOrigin}'"
+
+  # ─── Lambda Functions ─────────────────────────────────────────────────
+  GenerateQuestionFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: InterviewAI_GenerateQuestion
+      Handler: index.handler
+      CodeUri: lambda/generateQuestion/
+      Timeout: 60
+      MemorySize: 512
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref SessionsTable
+        - S3CrudPolicy:
+            BucketName: !Ref StorageBucket
+        - Statement:
+            - Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+              Resource: '*'
+      Events:
+        PostQuestion:
+          Type: Api
+          Properties:
+            RestApiId: !Ref InterviewApi
+            Path: /generate-question
+            Method: POST
+
+  EvaluateAnswerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: InterviewAI_EvaluateAnswer
+      Handler: index.handler
+      CodeUri: lambda/evaluateAnswer/
+      Timeout: 60
+      MemorySize: 512
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref SessionsTable
+        - S3CrudPolicy:
+            BucketName: !Ref StorageBucket
+        - Statement:
+            - Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+              Resource: '*'
+      Events:
+        PostEvaluate:
+          Type: Api
+          Properties:
+            RestApiId: !Ref InterviewApi
+            Path: /evaluate-answer
+            Method: POST
+
+  SaveSessionFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: InterviewAI_SaveSession
+      Handler: index.handler
+      CodeUri: lambda/saveInterviewSession/
+      Timeout: 30
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref SessionsTable
+        - S3CrudPolicy:
+            BucketName: !Ref StorageBucket
+      Events:
+        PostSession:
+          Type: Api
+          Properties:
+            RestApiId: !Ref InterviewApi
+            Path: /save-session
+            Method: POST
+
+  GetResultFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: InterviewAI_GetResult
+      Handler: index.handler
+      CodeUri: lambda/getInterviewResult/
+      Timeout: 15
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref SessionsTable
+        - S3ReadPolicy:
+            BucketName: !Ref StorageBucket
+      Events:
+        GetResult:
+          Type: Api
+          Properties:
+            RestApiId: !Ref InterviewApi
+            Path: /interview-result
+            Method: GET
+
+  ManageUserFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: InterviewAI_ManageUser
+      Handler: index.handler
+      CodeUri: lambda/manageUser/
+      Timeout: 15
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref UsersTable
+      Events:
+        PostUser:
+          Type: Api
+          Properties:
+            RestApiId: !Ref InterviewApi
+            Path: /user
+            Method: POST
+        GetUser:
+          Type: Api
+          Properties:
+            RestApiId: !Ref InterviewApi
+            Path: /user
+            Method: GET
+
+  # ─── DynamoDB Tables ──────────────────────────────────────────────────
+  UsersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: InterviewAI_Users
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: email
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: EmailIndex
+          KeySchema:
+            - AttributeName: email
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+
+  SessionsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: InterviewAI_Sessions
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: sessionId
+          AttributeType: S
+        - AttributeName: userdId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: sessionId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: UserIdIndex
+          KeySchema:
+            - AttributeName: userdId
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+
+  FeedbackTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: InterviewAI_Feedback
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: feedbackId
+          AttributeType: S
+        - AttributeName: sessionId
+          AttributeType: S
+        - AttributeName: userId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: feedbackId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: SessionIndex
+          KeySchema:
+            - AttributeName: sessionId
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+        - IndexName: UserFeedbackIndex
+          KeySchema:
+            - AttributeName: userId
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+
+  # ─── S3 Bucket ────────────────────────────────────────────────────────
+  StorageBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'interview-ai-storage-${AWS::AccountId}'
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: ArchiveOldSessions
+            Status: Enabled
+            Prefix: sessions/
+            Transitions:
+              - TransitionInDays: 90
+                StorageClass: STANDARD_IA
+              - TransitionInDays: 365
+                StorageClass: GLACIER
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders: ['*']
+            AllowedMethods: [GET, PUT, POST]
+            AllowedOrigins:
+              - !Ref AllowedOrigin
+            MaxAge: 3600
+
+# ============================================================================
+# OUTPUTS
+# ============================================================================
+Outputs:
+  ApiUrl:
+    Description: API Gateway endpoint URL
+    Value: !Sub 'https://${InterviewApi}.execute-api.${AWS::Region}.amazonaws.com/${Environment}'
+    Export:
+      Name: InterviewAI-ApiUrl
+
+  UsersTableName:
+    Description: DynamoDB Users table name
+    Value: !Ref UsersTable
+
+  SessionsTableName:
+    Description: DynamoDB Sessions table name
+    Value: !Ref SessionsTable
+
+  FeedbackTableName:
+    Description: DynamoDB Feedback table name
+    Value: !Ref FeedbackTable
+
+  StorageBucketName:
+    Description: S3 storage bucket name
+    Value: !Ref StorageBucket
+
+  GenerateQuestionArn:
+    Description: Generate Question Lambda ARN
+    Value: !GetAtt GenerateQuestionFunction.Arn
+
+  EvaluateAnswerArn:
+    Description: Evaluate Answer Lambda ARN
+    Value: !GetAtt EvaluateAnswerFunction.Arn
